@@ -4,9 +4,27 @@ import java.lang.reflect.Field;
 
 public class ContextCapabilities {
 
-    org.lwjgl.opengl.GLCapabilities cap = org.lwjgl.opengl.GL.getCapabilities();
+    org.lwjgl.opengl.GLCapabilities cap;
+
+    private static int snapshotSeq = 0;
 
     public ContextCapabilities() {
+
+        int seq = ++snapshotSeq;
+        try {
+            cap = org.lwjgl.opengl.GL.getCapabilities();
+        } catch (Throwable t) {
+            // LWJGL3 has no capabilities for this thread yet: leave cap null
+            // (all flags stay false) instead of failing class initialization.
+            cap = null;
+        }
+
+        if (cap == null) {
+            // No LWJGL3 capabilities yet: every flag stays false. GLContext
+            // rebuilds this snapshot once Display.create() produced them.
+            System.out.println("[lwjglx-caps] snapshot #" + seq + " no LWJGL3 caps yet, flags stay false");
+            return;
+        }
 
         Field[] fields = org.lwjgl.opengl.GLCapabilities.class.getFields();
 
@@ -28,6 +46,76 @@ public class ContextCapabilities {
         } catch (Exception e) {
             System.out.println(e);
         }
+
+        applyGlesCoreFixups();
+    }
+
+    /**
+     * GLES core-semantics fixups for the LWJGL2 compatibility snapshot.
+     *
+     * LWJGL3's desktop capability checks test for desktop-only entry points
+     * (glFogCoordf, glFramebufferTexture1D, glClampColor, ...) and for
+     * desktop extension names, so an OpenGL ES context reports the legacy EXT
+     * framebuffer flags as false. Minecraft 1.7.10 (OpenGlHelper) then
+     * concludes framebuffer objects are unsupported and silently no-ops every
+     * FBO operation, which leaves the 1.7.10 main-menu panorama pipeline
+     * painting into the default framebuffer.
+     *
+     * Both EXT spellings below are core in GLES 2.0+, so mirroring them onto
+     * a GLES context is semantically exact. Only these two flags are forced:
+     * OpenGL30 / GL_ARB_framebuffer_object stay false so Minecraft selects
+     * the w==2 (EXT_framebuffer_object) code path, whose JNI entry points
+     * (Java_org_lwjgl_opengl_EXTFramebufferObject_*) exist in the Android
+     * lwjgl_opengl library; the GL30/ARB entry points do not.
+     */
+    private void applyGlesCoreFixups() {
+        boolean androidFs = false;
+        try {
+            androidFs = new java.io.File("/system/build.prop").exists();
+        } catch (Throwable ignored) {}
+        boolean androidCls = false;
+        try {
+            Class.forName("android.os.Build");
+            androidCls = true;
+        } catch (Throwable ignored) {}
+        String version = safeGetString(7937); // GL_VERSION
+        String renderer = safeGetString(7936); // GL_RENDERER
+        boolean esVer = version != null && version.contains("ES");
+        boolean esRend = renderer != null && renderer.contains("ES");
+        if (androidFs || androidCls || esVer || esRend) {
+            forceTrue("GL_EXT_framebuffer_object");
+            forceTrue("GL_EXT_blend_func_separate");
+        }
+        System.out.println("[lwjglx-caps] snapshot #" + snapshotSeq
+            + " androidFs=" + androidFs + " androidCls=" + androidCls
+            + " esVer=" + esVer + " esRend=" + esRend
+            + " ver=\"" + version + "\" rend=\"" + renderer + "\""
+            + " -> extFBO=" + GL_EXT_framebuffer_object
+            + " extBlend=" + GL_EXT_blend_func_separate);
+    }
+
+    /**
+     * Probe order note: (0) /system/build.prop first (Android filesystem
+     * marker - hits on every Android device regardless of GL string
+     * disguising and needs no android classes on the classpath), then the
+     * android.os.Build class probe, then ES-string probes on GL_VERSION and
+     * GL_RENDERER. On WMCL's embedded HotSpot only (0) can hit; on
+     * FCL-style ART runtimes (c) also hits.
+     */
+
+    private String safeGetString(int name) {
+        try {
+            return GL11.glGetString(name);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void forceTrue(String name) {
+        try {
+            Field f = ContextCapabilities.class.getField(name);
+            f.setBoolean(this, true);
+        } catch (Exception ignored) {}
     }
 
     public boolean GL_AMD_blend_minmax_factor;
